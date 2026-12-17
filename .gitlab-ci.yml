@@ -1,0 +1,225 @@
+image: python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de
+
+stages:
+  - lint
+  - test
+  - security
+  - build
+  - packaging
+  - prep
+  - release
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PIP_AUDIT_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip-audit"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PLOM_MODEL_CACHE: "$CI_PROJECT_DIR/.cache/models"
+  PYTHONPATH: "$CI_PROJECT_DIR/src"
+  # $CI_REGISTRY_IMAGE is:
+  # registry.gitlab.com/plom/lightweight-compute-server
+  IM: $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG
+  IM_LATEST: $CI_REGISTRY_IMAGE:latest
+
+cache:
+  key:
+    files:
+      - requirements-dev.lock
+  paths:
+    - .cache/pip
+    - .cache/pip-audit
+    - .cache/models
+
+.dev_setup: &dev_setup
+  before_script:
+    - python -m venv .venv
+    - source .venv/bin/activate
+    - python -m pip install --upgrade pip==26.1.2
+    - python -m pip install --require-hashes -r requirements-dev.lock
+
+.runtime_setup: &runtime_setup
+  before_script:
+    - python -m venv .venv
+    - source .venv/bin/activate
+    - python -m pip install --upgrade pip==26.1.2
+    - python -m pip install --require-hashes -r requirements.lock
+
+lint:
+  stage: lint
+  <<: *dev_setup
+  script:
+    - ruff check .
+    - ruff format --check .
+
+# block release unless tag matches in-source version
+tag_matches_ver:
+  stage: lint
+  image: python:3
+  rules:
+   - if: $CI_COMMIT_TAG
+  script:
+    - export VER=`sed -nr 's/^__version__ = \"(.+)\"/\1/p' src/api.py`
+    - echo "Extracted version string '$VER'"
+    - echo "Now comparing to CI_COMMIT_TAG '$CI_COMMIT_TAG'"
+    - echo $VER
+    - echo $CI_COMMIT_TAG
+    # note reversed logic and extra "v"
+    - python3 -c "exit(not 'v$VER' == '$CI_COMMIT_TAG')"
+
+test:
+  stage: test
+  <<: *dev_setup
+  script:
+    - pytest -v --junitxml=pytest-report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: pytest-report.xml
+    paths:
+      - pytest-report.xml
+    expire_in: 30 days
+
+model-smoke:
+  stage: test
+  <<: *runtime_setup
+  script:
+    - python -m plom_model_assets
+    - HF_HUB_OFFLINE=1 python scripts/smoke_test_models.py
+
+# On breaking API compared to the MR target branch, this job will fail
+api-break:
+  image: fedora:44
+  stage: test
+  <<: *runtime_setup
+  variables:
+    NEW_API_SPEC: "api_${CI_COMMIT_SHORT_SHA}.yaml"
+    EXISTING_API_SPEC: "api_target.yaml"
+    OASDIFF_VER: 1.32.1
+    UPSTREAM_REPO: "plom/lightweight-compute-server"
+  before_script:
+    - dnf install -y python3 glab git
+    - python3 -m venv .venv
+    - source .venv/bin/activate
+    - python3 -m pip install --upgrade pip==26.1.2
+    - python3 -m pip install --require-hashes -r requirements.lock
+    # as recommended: https://github.com/oasdiff/oasdiff#install-on-macos-and-linux-using-curl
+    - curl -fsSL https://raw.githubusercontent.com/oasdiff/oasdiff/main/install.sh | version=${OASDIFF_VER} sh
+    - git --version
+    - glab --version
+    - oasdiff --version
+    - git remote add upstream https://gitlab.com/${UPSTREAM_REPO}.git
+    - echo "Consider these various open merge requests"
+    - glab mr list --source-branch=$CI_COMMIT_BRANCH --repo=${UPSTREAM_REPO}
+    - read TARGET_REPO_NAME TARGET_BRANCH_NAME <<< $(./scripts/find-MR-target-branch.py --source $CI_COMMIT_BRANCH --repo ${UPSTREAM_REPO} --default "origin main")
+    # we expect to find at most one MR
+    - NUM_MRS=$(./scripts/find-MR-target-branch.py --source $CI_COMMIT_BRANCH --repo ${UPSTREAM_REPO} --default "origin main" | wc -l)
+    - TARGET_BRANCH=${TARGET_REPO_NAME}/${TARGET_BRANCH_NAME}
+    - echo "We think the target branch is '$TARGET_BRANCH'"
+    - echo "Next ensure we have that target branch for comparing"
+    - git fetch ${TARGET_REPO_NAME} ${TARGET_BRANCH_NAME}
+    - git checkout ${TARGET_BRANCH}
+    - git checkout $CI_COMMIT_BRANCH --
+    - git branch -avv
+  script:
+    - python3 scripts/dump_openapi_spec.py $NEW_API_SPEC
+    - git checkout ${TARGET_BRANCH}
+    - python3 scripts/dump_openapi_spec.py $EXISTING_API_SPEC
+    - oasdiff breaking --color always --fail-on WARN $EXISTING_API_SPEC $NEW_API_SPEC
+  artifacts:
+    when: always
+    paths:
+      - $NEW_API_SPEC
+      - $EXISTING_API_SPEC
+    expire_in: 30 days
+  allow_failure: true
+
+dependency-audit:
+  stage: security
+  before_script:
+    - python -m venv .audit-venv
+    - source .audit-venv/bin/activate
+    - python -m pip install --upgrade pip==26.1.2
+    - python -m pip install pip-audit==2.10.1
+  script:
+    - pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$PIP_AUDIT_CACHE_DIR" --requirement requirements.lock --format cyclonedx-json --output python-sbom.cdx.json
+  artifacts:
+    when: always
+    paths:
+      - python-sbom.cdx.json
+    expire_in: 30 days
+
+# Build a container on every commit.
+# This is ok while heavy assets (ml models) aren't built into the container.
+container-image:
+  image: docker:29.6.1
+  services: 
+    - docker:29.6.1-dind
+  stage: build
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build --tag $IM . -f Containerfile
+    - docker push $IM
+
+gitlab-container-registry-tag-latest:
+  image: docker:29.6.1
+  services:
+    - docker:29.6.1-dind
+  stage: packaging
+  needs: ["container-image"]
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker pull $IM
+    - docker tag $IM $IM_LATEST
+    - docker push $IM_LATEST
+  only:
+    - main
+    - tags
+
+# push to the image to the docker.io container registry, using credentials from GitLab's secrets
+push-to-docker-io:
+  image: docker:29.6.1
+  services:
+    - docker:29.6.1-dind
+  stage: prep
+  rules:
+   - if: $CI_COMMIT_TAG
+  before_script:
+    - docker login -u $DOCKER_IO_REGISTRY_USER -p $DOCKER_IO_REGISTRY_TOKEN docker.io
+  script:
+    - echo $CI_COMMIT_TAG
+    - docker pull $IM
+    # strip the leading v in vx.y.z
+    - export VER=${CI_COMMIT_TAG:1}
+    # strip the .z in x.y.z
+    - export VER_MINOR=`echo $VER | sed -e "s/^\(\d*\.\d*\).\d*/\1/"`
+    - docker tag $IM plomgrading/lightweight-compute-server:$VER
+    - docker tag plomgrading/lightweight-compute-server:$VER plomgrading/lightweight-compute-server:$VER_MINOR
+    - docker tag plomgrading/lightweight-compute-server:$VER plomgrading/lightweight-compute-server:latest
+    - docker push plomgrading/lightweight-compute-server:$VER
+    - docker push plomgrading/lightweight-compute-server:$VER_MINOR
+    - docker push plomgrading/lightweight-compute-server:latest
+
+
+release_job:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    - echo 'running release_job'
+    - echo "Draft of release notes follows (newlines eaten)"
+    - touch release_desc.md
+    - echo "Please see assets for source code and containers." > release_desc.md
+  release:
+    name: 'Release $CI_COMMIT_TAG'
+    description: './release_desc.md'
+    tag_name: '$CI_COMMIT_TAG'
+    ref: '$CI_COMMIT_TAG'
+    milestones:
+      # ${CI_COMMIT_TAG:1} might strip the leading v
+      - $CI_COMMIT_TAG
+    assets:
+      links:
+        - name: "Lightweight Compute Server on DockerHub"
+          url: "https://hub.docker.com/r/plomgrading/lightweight-compute-server"
+          link_type: "other"
