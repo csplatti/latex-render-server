@@ -1,4 +1,4 @@
-"""Bearer-token authentication for Plom ML Server endpoints."""
+"""Bearer-token authentication for LaTeX service endpoints."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from .config import settings
 
 
 def require_token(authorization: Annotated[str | None, Header()] = None) -> None:
-    """Require a bearer token when PLOM_DIGIT_TOKEN is configured."""
+    """Require a bearer token when PLOM_LATEX_TOKEN is configured."""
     expected = settings.token
     if not expected:
         return

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from plom_digit_service.request_limits import RequestProtectionMiddleware
+from latex_service.request_limits import RequestProtectionMiddleware
 
 
 @dataclass(frozen=True)
@@ -125,5 +125,40 @@ def test_returns_timeout_and_holds_slot_until_work_finishes() -> None:
         assert timeout_response.json()["detail"]["error"]["code"] == ("REQUEST_TIMEOUT")
         assert busy_response.status_code == 503
         assert recovered_response.status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_stalled_body_timeout_releases_slot() -> None:
+    async def scenario() -> None:
+        never = asyncio.Event()
+        sent = []
+        called = False
+
+        async def endpoint() -> dict[str, str]:
+            nonlocal called
+            called = True
+            return {"status": "ok"}
+
+        middleware = RequestProtectionMiddleware(
+            _test_app(Limits(), endpoint),
+            settings_provider=lambda: Limits(request_timeout_seconds=0.01),
+            inference_paths=frozenset({"/infer"}),
+        )
+
+        async def receive():
+            await never.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/infer", "headers": []}
+        await middleware(scope, receive, send)
+        await asyncio.gather(*list(middleware._background_tasks), return_exceptions=True)
+        await asyncio.sleep(0)
+        assert sent[0]["status"] == 504
+        assert middleware._active_inference == 0
+        assert not called
 
     asyncio.run(scenario())

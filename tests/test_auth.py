@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 from fastapi import HTTPException
 
-from plom_digit_service import auth
+from latex_service import auth
 
 
 def _enable_auth(monkeypatch: pytest.MonkeyPatch, token: str = "secret") -> None:

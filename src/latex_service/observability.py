@@ -2,30 +2,26 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 import logging
 import time
+from contextvars import ContextVar
 from uuid import uuid4
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-
 logger = logging.getLogger("uvicorn.error")
 _request_id: ContextVar[str] = ContextVar("request_id", default="unavailable")
 _REQUEST_ID_HEADER = b"x-request-id"
-_HEALTH_PATHS = frozenset({"/health/live", "/health/ready", "/omr/health/ready"})
+_HEALTH_PATHS = frozenset({"/health/live", "/health/ready"})
 _SAFE_LOG_PATHS = frozenset(
     {
         "/docs",
         "/health/live",
         "/health/ready",
-        "/omr/health/ready",
-        "/omr/infer",
         "/openapi.json",
         "/redoc",
-        "/v1/digitid/",
-        "/v1/digitid/ndigits/",
+        "/api/v1/texpng",
     }
 )
 

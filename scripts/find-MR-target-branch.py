@@ -13,8 +13,8 @@ Requires glab and git to be installed
 """
 
 import argparse
-import subprocess
 import json
+import subprocess
 import sys
 
 REMOTE_NAME = "upstream"

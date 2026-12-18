@@ -1,10 +1,12 @@
+#!/usr/bin/env python3
 """Generate the openAPI compliant API spec as a .yaml file."""
-
-from api import app
 
 from datetime import datetime
 from sys import argv
+
 import yaml
+
+from api import app
 
 if __name__ == "__main__":
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

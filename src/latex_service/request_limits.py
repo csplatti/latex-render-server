@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import logging
+from collections.abc import Callable
 from threading import Lock
 from typing import Protocol
 
@@ -12,7 +12,6 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .observability import current_request_id
-
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -96,7 +95,7 @@ class RequestProtectionMiddleware:
             task.result()
         except _RequestBodyTooLarge:
             return
-        except Exception as exc:  # pragma: no cover - defensive logging
+        except Exception as exc:  # pragma: no cover - defensive logging  # noqa: BLE001
             logger.error(
                 "Timed-out inference failed request_id=%s error_type=%s",
                 current_request_id(),
@@ -174,6 +173,7 @@ class RequestProtectionMiddleware:
         response_started = False
         suppress_response = False
         release_on_exit = True
+        body_read_complete = False
 
         async def guarded_send(message: Message) -> None:
             nonlocal response_started
@@ -183,7 +183,35 @@ class RequestProtectionMiddleware:
                 response_started = True
             await send(message)
 
-        task = asyncio.create_task(self.app(scope, limited_receive, guarded_send))
+        async def run_request() -> None:
+            # Read the bounded body before FastAPI's parser can catch receive
+            # errors and replace the intended 413 with a generic 400.
+            nonlocal body_read_complete
+            body = bytearray()
+            while True:
+                message = await limited_receive()
+                if message["type"] != "http.request":
+                    first_message = message
+                    break
+                body.extend(message.get("body", b""))
+                if not message.get("more_body", False):
+                    first_message = {
+                        "type": "http.request", "body": bytes(body), "more_body": False
+                    }
+                    break
+            body_read_complete = True
+            pending: Message | None = first_message
+
+            async def replay_receive() -> Message:
+                nonlocal pending
+                if pending is not None:
+                    message, pending = pending, None
+                    return message
+                return await limited_receive()
+
+            await self.app(scope, replay_receive, guarded_send)
+
+        task = asyncio.create_task(run_request())
         try:
             try:
                 await asyncio.wait_for(
@@ -196,6 +224,8 @@ class RequestProtectionMiddleware:
                     suppress_response = True
                     release_on_exit = False
                     self._track_background_task(task)
+                    if not body_read_complete:
+                        task.cancel()
                     await self._send_error(
                         scope,
                         receive,
@@ -212,6 +242,8 @@ class RequestProtectionMiddleware:
                     suppress_response = True
                     release_on_exit = False
                     self._track_background_task(task)
+                    if not body_read_complete:
+                        task.cancel()
                 raise
             except _RequestBodyTooLarge:
                 await self._send_error(
